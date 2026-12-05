@@ -280,7 +280,7 @@ class ShellService(
 
     /**
      * 先确认用户没在主屏用这个 App:若它在主屏有可见的任务就不启动(返回 [START_IN_USE_ON_MAIN]),
-     * 否则系统会把用户正在看的界面挪走或打断。后台任务可以被拉到虚拟屏上。
+     * 否则系统会把用户正在看的界面挪走或打断。Build 68:主屏上只在后台的任务先关掉(和最近任务里划掉一样),见 [MainScreenClaim]。
      * 再解析启动入口(包里有些 Activity 是跳板,直接启动会立刻跳走、只在虚拟屏留下空任务),
      * 以 shell 包名调用 IActivityTaskManager.startActivityAsUser,带 ActivityOptions.setLaunchDisplayId。
      * 占用只看本来那份(Mika 所在用户里的):用户在主屏用着装在别的用户里的那份时,不挡这一份。
@@ -293,24 +293,157 @@ class ShellService(
      * 再以那份用户启动,接口不可用时退回 `am start --user`。
      */
     private fun start(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
+        startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
-        try {
-            if (inUseOnMainScreen(packageName, userId)) return START_IN_USE_ON_MAIN
+        val claim = try {
+            val claim = mainScreenClaim(packageName, userId)
+            if (claim is MainScreenClaim.InUse) {
+                startNote = "$packageName user $userId: main screen in use (${claim.why})"
+                return if (claim.why == MainScreenClaim.IN_USE_VISIBLE) START_IN_USE_ON_MAIN else START_USED_ON_MAIN
+            }
             if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
+            claim as MainScreenClaim.Free
         } catch (t: Throwable) {
             // 看不清主屏状态时宁可不启动,也不冒险打扰用户
             Log.e(TAG, "cannot inspect main-screen tasks", t)
             return START_ERROR
         }
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
-        if (resumeKept(displayId, packageName, userId)) return START_OK
-        val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
-        intent.addFlags(AGENT_TASK_FLAGS)
-        val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
-        // 另一份用户里的先走桌面打开图标的那条路:有的系统对程序启动的另一份先弹「用哪一个打开」,桌面这条路不弹
-        val component = intent.component
-        if (userId != myUser && component != null && startAsLauncher(component, userId, options)) return START_OK
-        val ok = try {
+        if (resumeKept(displayId, packageName, userId)) {
+            startNote = "$packageName user $userId display $displayId; resumed the task kept from the last run"
+            return START_OK
+        }
+        // Build 68: the owner is not using it, so its tasks on the owner's screen are only in the background. Close them
+        // (as a swipe in recents would) so the app opens fresh on the agent's window and nothing of it is left on, or
+        // pulled from, the owner's screen. See [MainScreenClaim].
+        val note = StringBuilder("$packageName user $userId display $displayId")
+        try {
+            // Build 68 (review A, item 2): a background task that will not close would be brought to the front where it is,
+            // on the owner's screen (setLaunchDisplayId only places a new task). Move it to the agent's window instead, or
+            // do not open at all.
+            for (id in closeBackground(claim, packageName, displayId, note)) {
+                val moved = runCatching { moveTask(id, displayId) }.getOrDefault(false)
+                note.append("; moved stuck task $id ok=$moved")
+                if (!moved) {
+                    Log.w(TAG, "main screen: task $id of $packageName neither closed nor moved; not opening")
+                    return START_MAIN_TASK_STUCK
+                }
+            }
+            val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
+            intent.addFlags(AGENT_TASK_FLAGS)
+            val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
+            val component = intent.component
+            if (userId != myUser && component != null) return startCopy(displayId, packageName, userId, intent, component, options, note)
+            if (startDirect(displayId, packageName, userId, intent, options)) START_OK else startFailure(displayId)
+        } finally {
+            startNote = note.toString()
+        }
+    }
+
+    /** Build 68 (review A, item 5): what the last opening did on the owner's screen and which way a copy opened, for the link's log. */
+    @Volatile private var startNote: String? = null
+
+    override fun lastStartNote(): String? = startNote
+
+    override fun displayTrusted(displayId: Int): Int {
+        val vd = synchronized(displays) { displays[displayId] } ?: return -1
+        return if (runCatching { vd.display.flags and DISPLAY_FLAG_TRUSTED != 0 }.getOrDefault(false)) 1 else 0
+    }
+
+    /**
+     * Build 68 (pre-mortem of 05/12, item 3; review A, item 3): another copy (dual apps, work profile) opens first by the
+     * direct call, which keeps [AGENT_TASK_FLAGS] (out of the owner's recents) and the agent's screen. Each try counts only
+     * once a task of this copy is on [displayId]. Before any second try, a task of this copy the first one left on the
+     * owner's screen is moved to the agent's window (opening again would bring it to the front where it is), and new tasks
+     * of other apps on the agent's window (an "open with which" chooser) are closed. The launcher's way, which rebuilds the
+     * intent with its own flags and answers nothing when the system refuses, is the last try. When nothing arrives, the
+     * leftovers are cleared the same way and the answer is [START_COPY_NOT_ARRIVED].
+     */
+    private fun startCopy(
+        displayId: Int, packageName: String, userId: Int, intent: Intent, component: ComponentName, options: Bundle, note: StringBuilder,
+    ): Int {
+        val before = taskIdsOn(displayId)
+        val mainBefore = taskIdsOn(Display.DEFAULT_DISPLAY)
+        fun arrivedOrRecovered(path: String): Boolean {
+            if (copyArrived(displayId, packageName, userId)) { note.append("; copy_start path=$path"); return true }
+            val strayMoved = moveStrayCopy(displayId, packageName, userId, note)
+            clearNewOthers(displayId, before, packageName, userId, note)
+            clearNewChoosersOnMain(mainBefore, note)
+            if (strayMoved && copyArrived(displayId, packageName, userId)) { note.append("; copy_start path=$path+moved"); return true }
+            return false
+        }
+        val direct = startDirect(displayId, packageName, userId, intent, options)
+        if (direct && arrivedOrRecovered("direct")) return logCopy(START_OK, note)
+        if (!direct) {
+            moveStrayCopy(displayId, packageName, userId, note)
+            clearNewOthers(displayId, before, packageName, userId, note)
+            clearNewChoosersOnMain(mainBefore, note)
+        }
+        if (startAsLauncher(component, userId, options) && arrivedOrRecovered("launcher")) return logCopy(START_OK, note)
+        note.append("; copy_start path=none")
+        return logCopy(START_COPY_NOT_ARRIVED, note)
+    }
+
+    private fun logCopy(code: Int, note: StringBuilder): Int {
+        if (code == START_OK) Log.i(TAG, "copy_start $note") else Log.w(TAG, "copy_start $note")
+        return code
+    }
+
+    private fun taskIdsOn(displayId: Int): Set<Int> = runCatching {
+        val idField = TASK_INFO.getField("taskId")
+        tasksOn(displayId).map { idField.getInt(it) }.toSet()
+    }.getOrDefault(emptySet())
+
+    /** A task of this copy on the owner's screen (the opening landed there) goes to [displayId]. True when one was moved. */
+    private fun moveStrayCopy(displayId: Int, packageName: String, userId: Int, note: StringBuilder): Boolean {
+        val idField = TASK_INFO.getField("taskId")
+        val stray = runCatching { tasksOn(Display.DEFAULT_DISPLAY).filter { isCopy(it, packageName, userId) }.map { idField.getInt(it) } }
+            .getOrDefault(emptyList())
+        var moved = false
+        for (id in stray) {
+            val ok = runCatching { moveTask(id, displayId) }.getOrDefault(false)
+            note.append("; moved copy task $id from main ok=$ok")
+            moved = moved || ok
+        }
+        return moved
+    }
+
+    /**
+     * Review B, item 6: an "open with which" chooser this opening put on the owner's screen (a new task there whose base is
+     * one of the system's choosers) is closed, never tapped. Other new tasks on the owner's screen are the owner's and stay.
+     */
+    private fun clearNewChoosersOnMain(before: Set<Int>, note: StringBuilder) {
+        val idField = TASK_INFO.getField("taskId")
+        val choosers = runCatching {
+            tasksOn(Display.DEFAULT_DISPLAY).filter { t ->
+                idField.getInt(t) !in before && (TASK_INFO.getField("baseActivity").get(t) as? ComponentName)?.packageName in CHOOSER_PACKAGES
+            }.map { idField.getInt(it) }
+        }.getOrDefault(emptyList())
+        for (id in choosers) note.append("; closed chooser task $id on main ok=${runCatching { removeTask(id) }.getOrDefault(false)}")
+    }
+
+    /** New tasks on [displayId] since [before] that are not this copy (a chooser, a stray screen) are closed. */
+    private fun clearNewOthers(displayId: Int, before: Set<Int>, packageName: String, userId: Int, note: StringBuilder) {
+        val idField = TASK_INFO.getField("taskId")
+        val extra = runCatching {
+            tasksOn(displayId).filter { idField.getInt(it) !in before && !isCopy(it, packageName, userId) }.map { idField.getInt(it) }
+        }.getOrDefault(emptyList())
+        for (id in extra) note.append("; closed other task $id on agent window ok=${runCatching { removeTask(id) }.getOrDefault(false)}")
+    }
+
+    /** A task of [packageName] in [userId] showed up on [displayId] within [COPY_ARRIVE_MS]. */
+    private fun copyArrived(displayId: Int, packageName: String, userId: Int): Boolean {
+        val until = SystemClock.uptimeMillis() + COPY_ARRIVE_MS
+        while (true) {
+            if (runCatching { tasksOn(displayId).any { isCopy(it, packageName, userId) } }.getOrDefault(false)) return true
+            if (SystemClock.uptimeMillis() >= until) return false
+            Thread.sleep(COPY_POLL_MS)
+        }
+    }
+
+    /** IActivityTaskManager.startActivityAsUser as shell, with [options] (the agent's screen); `am start` when it is missing. */
+    private fun startDirect(displayId: Int, packageName: String, userId: Int, intent: Intent, options: Bundle): Boolean {
+        return try {
             val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
             // (caller, callingPackage, callingFeatureId, intent, resolvedType, resultTo, resultWho,
             //  requestCode, flags, profilerInfo, options, userId)
@@ -318,15 +451,14 @@ class ShellService(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, null, null, null,
                 0, 0, null, options, if (userId == myUser) USER_CURRENT else userId,
             ) as Int
-            if (result < 0) Log.w(TAG, "startActivityAsUser($packageName, user $userId) -> $result")
-            result >= 0
+            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName, user $userId) -> $result")
+            startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-            val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
+            val component = intent.component?.flattenToShortString() ?: return false
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
             exec("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component) == 0
         }
-        if (ok) START_OK else startFailure(displayId)
     }
 
     /**
@@ -535,8 +667,8 @@ class ShellService(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, null, null, null,
                 0, 0, null, options, USER_CURRENT,
             ) as Int
-            if (result < 0) Log.w(TAG, "startActivityAsUser(link) -> $result")
-            result >= 0
+            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser(link) -> $result")
+            startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             val target = intent.component?.let { listOf("-n", it.flattenToShortString()) }
@@ -571,8 +703,8 @@ class ShellService(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, ShareIntent.TYPE, null, null,
                 0, 0, null, options, USER_CURRENT,
             ) as Int
-            if (result < 0) Log.w(TAG, "startActivityAsUser(share) -> $result")
-            result >= 0
+            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser(share) -> $result")
+            startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
@@ -608,8 +740,8 @@ class ShellService(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, intent.type, null, null,
                 0, 0, null, options.toBundle(), USER_CURRENT,
             ) as Int
-            if (result < 0) Log.w(TAG, "startActivityAsUser(${intent.action}) -> $result")
-            result >= 0
+            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser(${intent.action}) -> $result")
+            startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser(${intent.action}) refused as shell", t)
             false
@@ -648,8 +780,8 @@ class ShellService(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, page, null, null, null,
                 0, 0, null, options, USER_CURRENT,
             ) as Int
-            if (result < 0) Log.w(TAG, "startActivityAsUser(own page) -> $result")
-            result >= 0
+            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser(own page) -> $result")
+            startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             exec("am", "start", "--display", "$displayId", "--activity-clear-task", AM_EXCLUDE_FROM_RECENTS, "-n", component.flattenToShortString()) == 0
@@ -675,11 +807,55 @@ class ShellService(
     }
 
     /** 该包在主屏有可见任务,或者就是主屏最上面的任务。[userId] 不为空时只看那份用户里的(见 [sameCopy])。 */
-    private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean {
+    private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean =
+        mainScreenClaim(packageName, userId) is MainScreenClaim.InUse
+
+    /** Build 68: this copy's tasks on the owner's screen, judged by [MainScreenClaim] (in use, or only in the background). */
+    private fun mainScreenClaim(packageName: String, userId: Int?): MainScreenClaim {
         val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
-        return tasksOn(Display.DEFAULT_DISPLAY).withIndex().any { (index, task) ->
-            isCopy(task, packageName, userId) && (visibleField?.getBoolean(task) ?: (index == 0))
+        val activeField = runCatching { TASK_INFO.getField("lastActiveTime") }.getOrNull()
+        val idField = TASK_INFO.getField("taskId")
+        val userField = runCatching { TASK_INFO.getField("userId") }.getOrNull()
+        val now = SystemClock.elapsedRealtime()
+        val keptIds = synchronized(kept) { kept.keys.toSet() }
+        val rows = tasksOn(Display.DEFAULT_DISPLAY).map { task ->
+            val id = idField.getInt(task)
+            val taskUser = userField?.let { runCatching { it.getInt(task) }.getOrNull() }
+            fun matches(field: String) = sameCopy(
+                listOfNotNull((TASK_INFO.getField(field).get(task) as? ComponentName)?.packageName), taskUser, packageName, userId)
+            // A task the agent itself left behind the owner's screen (kept at a task's end) is not the owner's recent use.
+            val idle = if (id in keptIds) null else activeField?.let { f -> runCatching { now - f.getLong(task) }.getOrNull() }
+            MainScreenClaim.Row(id, matches("baseActivity"), matches("topActivity"), visibleField?.getBoolean(task), idle)
         }
+        return MainScreenClaim.decide(rows, playing = playingOnOwnersSide(packageName, userId))
+    }
+
+    /**
+     * Build 68 (review B, item 4): [packageName] (in [userId], when its session's user can be read) has a media session
+     * playing. Unreadable counts as not playing only when the sessions cannot be listed at all.
+     */
+    private fun playingOnOwnersSide(packageName: String, userId: Int?): Boolean = runCatching {
+        mediaControllers().any { c ->
+            c.packageName == packageName && (c.playbackState?.state ?: 0) in PLAYING_STATES && (userId == null || run {
+                val uid = runCatching { c.sessionToken.javaClass.getMethod("getUid").invoke(c.sessionToken) as Int }.getOrNull()
+                uid == null || uid / PER_USER_RANGE == userId
+            })
+        }
+    }.getOrDefault(false)
+
+    /**
+     * Build 68: closes the background tasks [MainScreenClaim] found on the owner's screen before the launch on
+     * [displayId]. Returns the tasks that would not close (the caller moves them or does not open).
+     */
+    private fun closeBackground(claim: MainScreenClaim.Free, packageName: String, displayId: Int, note: StringBuilder): List<Int> {
+        val stuck = mutableListOf<Int>()
+        for (id in claim.closeTaskIds) {
+            val closed = runCatching { removeTask(id) }.getOrDefault(false)
+            if (closed) synchronized(kept) { kept.remove(id) } else stuck += id
+            note.append("; main screen: closed background task $id ok=$closed")
+            Log.i(TAG, "main screen: closed background task $id of $packageName before opening on display $displayId ok=$closed")
+        }
+        return stuck
     }
 
     /**
@@ -1530,8 +1706,8 @@ class ShellService(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, null, null, null,
                 0, 0, null, options, USER_CURRENT,
             ) as Int
-            if (result < 0) Log.w(TAG, "startActivityAsUser($packageName, main screen) -> $result")
-            result >= 0
+            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName, main screen) -> $result")
+            startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
@@ -1899,6 +2075,9 @@ class ShellService(
         const val AM_EXCLUDE_FROM_RECENTS = "--activity-exclude-from-recents"
         const val START_OK = 0
         const val START_IN_USE_ON_MAIN = 1
+        /** Build 68: how long a started copy has to show a task on the agent's screen, and how often that is looked at. */
+        const val COPY_ARRIVE_MS = 2_000L
+        const val COPY_POLL_MS = 100L
         const val START_NOT_FOUND = 2
         const val START_ERROR = 3
         /** 冷启动被改成了普通启动:App 在 Mika 的屏以外还有任务。 */
@@ -1919,6 +2098,27 @@ class ShellService(
          * 领养的屏上启动结果为负」,没有更细的原因码。三个启动入口([start]、[startView]、[startShare])共用这一个码。
          */
         const val START_DISPLAY_REFUSED = 9
+        /** Build 68 (review A, item 2): a background task of the app on the owner's screen would neither close nor move. */
+        const val START_MAIN_TASK_STUCK = 10
+        /** Build 68 (review A, item 3): another copy was asked to open but no task of it reached the agent's screen. */
+        const val START_COPY_NOT_ARRIVED = 11
+        /**
+         * Build 68 (review B, items 3 and 4): the owner is not looking at the app, but used it a moment ago or it is
+         * playing on their side; its background task is theirs. Answered as app_in_use_by_user, without the retries a
+         * visible task gets.
+         */
+        const val START_USED_ON_MAIN = 12
+        /** The system's "open with which" screens (AOSP's resolver in the framework, Android 14's IntentResolver, HyperOS's dual apps). */
+        private val CHOOSER_PACKAGES = setOf("android", "com.android.intentresolver", "com.miui.securitycore")
+        /** PlaybackState states that mean the session is playing or about to (playing, seeking, buffering, connecting, skipping). */
+        private val PLAYING_STATES = setOf(3, 4, 5, 6, 8, 9, 10, 11)
+
+        /**
+         * Build 68 (review A, item 4): ActivityManager's start results that mean the activity is there (START_SUCCESS,
+         * START_RETURN_INTENT_TO_CALLER, START_TASK_TO_FRONT, START_DELIVERED_TO_TOP). START_SWITCHES_CANCELED (100) and
+         * START_ABORTED (102) are positive too, and are failures.
+         */
+        fun startedOk(result: Int): Boolean = result in 0..3
 
         // appCopyUsers 的 Bundle
         const val KEY_COPY_USERS = "users"
@@ -1953,6 +2153,9 @@ class ShellService(
         private const val FLAG_ROTATES_WITH_CONTENT = 1 shl 7
         private const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         private const val FLAG_TRUSTED = 1 shl 10
+        /** android.view.Display.FLAG_TRUSTED (hidden), as the display reports it (VIRTUAL_DISPLAY_FLAG_TRUSTED is the request). */
+        private val DISPLAY_FLAG_TRUSTED: Int =
+            runCatching { Display::class.java.getField("FLAG_TRUSTED").getInt(null) }.getOrDefault(1 shl 7)
         private const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
         private const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
